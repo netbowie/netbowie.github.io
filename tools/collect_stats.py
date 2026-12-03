@@ -44,17 +44,38 @@ $tz  = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperat
 """
 
 
+SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+POWERSHELL = SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+PING = SYSTEM32 / "PING.EXE"
+
+# The cron runner hands the script a minimal PATH, where "powershell" and "ping"
+# do not resolve -> every probe silently returned nothing and the dashboard
+# published nulls. Always call the executables by absolute path and give the
+# child process a PATH that includes System32.
+CHILD_ENV = dict(os.environ)
+CHILD_ENV["PATH"] = os.pathsep.join([
+    str(SYSTEM32),
+    str(SYSTEM32 / "WindowsPowerShell" / "v1.0"),
+    os.environ.get("PATH", ""),
+])
+
+
 def run(cmd: list[str], timeout: int = 60) -> str:
+    exe = Path(cmd[0])
+    if not exe.is_absolute():
+        candidate = SYSTEM32 / cmd[0]
+        if candidate.exists():
+            cmd = [str(candidate)] + cmd[1:]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           errors="replace")
+                           errors="replace", env=CHILD_ENV)
         return (p.stdout or "") + (p.stderr or "")
     except Exception:
         return ""
 
 
 def machine() -> dict:
-    raw = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
+    raw = run([str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
     m = re.search(r"\{.*\}", raw, re.S)
     if not m:
         return {}
@@ -65,7 +86,7 @@ def machine() -> dict:
 
 
 def internet() -> dict:
-    out = run(["ping", "-n", "4", "-w", "1000", "1.1.1.1"], 20)
+    out = run([str(PING), "-n", "4", "-w", "1000", "1.1.1.1"], 20)
     loss = re.search(r"\((\d+)% loss\)", out)
     avg = re.search(r"Average = (\d+)ms", out)
     return {
@@ -215,6 +236,13 @@ def main() -> int:
         "lat": stats["net"]["latency_ms"],
     })
     stats["history"] = stats["history"][-HISTORY_MAX:]
+
+    # refuse to publish a payload that says nothing: a silent all-null stats.json
+    # looks "live" on the dashboard while every number is a dash
+    if stats["cpu"]["load"] is None and not stats["ram"]["total_gb"] and not stats["disk"]["total_gb"]:
+        print("probe failed: no CPU/RAM/disk data (powershell or ping unavailable)",
+              file=sys.stderr)
+        return 1
 
     OUT.write_text(json.dumps(stats, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"wrote {OUT} ({len(stats['history'])} history points)")
