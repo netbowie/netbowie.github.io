@@ -13,6 +13,7 @@ import platform
 import re
 import sqlite3
 import subprocess
+import tempfile
 import sys
 import urllib.request
 from datetime import datetime, timezone
@@ -44,6 +45,8 @@ $tz  = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperat
 """
 
 
+LAST_RAW: dict[str, str] = {}
+
 SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 POWERSHELL = SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
 PING = SYSTEM32 / "PING.EXE"
@@ -61,21 +64,40 @@ CHILD_ENV["PATH"] = os.pathsep.join([
 
 
 def run(cmd: list[str], timeout: int = 60) -> str:
+    """Run a command and return its combined output.
+
+    The Hermes cron worker gives the script *invalid std handles*, so a plain
+    subprocess.run(..., capture_output=True) dies with
+    "OSError: [WinError 6] The handle is invalid" — which is why every probe
+    came back empty and the dashboard showed nulls. Handing the child a real
+    file handle for stdout/stderr and reading that file back sidesteps the
+    inherited-handle problem entirely.
+    """
     exe = Path(cmd[0])
     if not exe.is_absolute():
         candidate = SYSTEM32 / cmd[0]
         if candidate.exists():
             cmd = [str(candidate)] + cmd[1:]
+
+    tmp = Path(tempfile.gettempdir()) / f"luna26-probe-{os.getpid()}-{id(cmd)}.txt"
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           errors="replace", env=CHILD_ENV)
-        return (p.stdout or "") + (p.stderr or "")
-    except Exception:
+        with open(tmp, "w+", encoding="utf-8", errors="replace") as fh:
+            subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                           timeout=timeout, env=CHILD_ENV, creationflags=0x08000000)
+        return tmp.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001 - surface the reason, not a traceback
+        LAST_RAW["err"] = f"{type(exc).__name__}: {exc}"
         return ""
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def machine() -> dict:
     raw = run([str(POWERSHELL), "-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
+    LAST_RAW["powershell"] = raw
     m = re.search(r"\{.*\}", raw, re.S)
     if not m:
         return {}
@@ -240,8 +262,12 @@ def main() -> int:
     # refuse to publish a payload that says nothing: a silent all-null stats.json
     # looks "live" on the dashboard while every number is a dash
     if stats["cpu"]["load"] is None and not stats["ram"]["total_gb"] and not stats["disk"]["total_gb"]:
-        print("probe failed: no CPU/RAM/disk data (powershell or ping unavailable)",
-              file=sys.stderr)
+        raw = (LAST_RAW.get("powershell") or "").strip().replace("\n", " ")[:400]
+        print("probe failed: no CPU/RAM/disk data", file=sys.stderr)
+        print(f"  powershell={POWERSHELL} exists={POWERSHELL.exists()}", file=sys.stderr)
+        print(f"  TEMP={os.environ.get('TEMP')!r} HOME={os.environ.get('USERPROFILE')!r}", file=sys.stderr)
+        print(f"  raw: {raw or '<empty>'}", file=sys.stderr)
+        print(f"  run error: {LAST_RAW.get('err')}", file=sys.stderr)
         return 1
 
     OUT.write_text(json.dumps(stats, indent=1, ensure_ascii=False), encoding="utf-8")
